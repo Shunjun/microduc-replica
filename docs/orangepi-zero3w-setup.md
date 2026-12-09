@@ -2,6 +2,8 @@
 
 整理日期：2026-11-28。适用于本项目的 **Orange Pi Zero 3W / Allwinner A733 / 1 GB**，不是 Radxa Zero 3W。
 
+后续 UART 24/48 MHz 时钟排查、飞特舵机通信、柔顺跟随与内部限位问题，见 [联调问题记录](orangepi-feetech-debugging.md)。
+
 本文按这次重新烧录后的实际操作整理。系统启动、SSH、引脚配置、改用户名和欢迎标题已经有实机输出；Wi-Fi 定时检查已运行，但断网后热点连接尚未实测。本轮 Microduck 安装曾停在 ONNX Runtime 下载失败，后文提供的 **1.23.2 是临时绕过方案**，不是已修复的正式安装流程。
 
 不保存实际登录密码、Wi-Fi 密码、代理认证信息或私钥。文中的 IP、磁盘编号和文件路径需要按设备实际情况确认。
@@ -567,3 +569,64 @@ dmesg | grep -i -E 'mmc|sdhci|sdc|card'
 最后在**同一张卡**上重刷上述官方镜像后成功启动。证明板载卡槽并非完全不能工作，但不能据此判定原故障的唯一原因，也不能保证卡长期健康。若再次出现读写错误，优先使用可靠读卡器和另一张卡对照；有 I/O 错误且需要保留数据时先做恢复副本，不直接运行 `fsck -y`。
 
 官方资料归档：[Orange Pi Zero 3W 手册与原理图](../hardware/orangepi-zero3w/README.md)。手册 PDF 第 9 页（正文第 2 页）注明 TF 卡最高支持 128 GB；PDF 第 42 页（正文第 35 页）给出插入已烧录镜像的卡后启动的流程，并未直接声称“无卡无画面就能证明硬件正常”。
+
+
+## 11. 2026-12-04 重新部署记录
+
+本次从 NAS 保留的同版本官方压缩包重新刷写，经虚拟机刷新块缓存后，读回镜像覆盖的
+`4424990720` 字节，SHA-256 与包内 `.sha` 一致：
+`0dbf4f5de26760760afe859c70e69cab695e6aedd38d6bd238b7c3a6572f5537`。
+临时解压镜像随后删除，原 `.7z` 保留。这项校验不代表整张卡或主控卡槽已经完成长期可靠性测试。
+
+复装完成：账号与主机名为 `microduck`，保留 UID/GID 1000 和已有用户组，补齐 I²C 权限；
+SSH、tty1 自动登录、彩色欢迎标题、Wi-Fi 回退定时器已恢复。密码不记录在本文中。
+复装过程没有断开正在使用的普通 Wi-Fi，也没有实测热点客户端连接。
+
+### 恢复 UART 的 48 MHz 配置
+
+此处只适用于本次已核对的 **6.6.98-sun60iw2 / sun60i-a733-orangepi-zero3w.dtb**。
+该镜像的 UART0 `clocks` 属性为 `<0x12 154>`：`0x12` 是本设备树 CCU 的 phandle，
+154 是 UART0 门控。CCU 的 APB_UART 时钟编号为 46，PLL_PERIPH0_480M 为 6。
+**不要将 phandle 数值直接套用到其他版本设备树。**
+
+本次 `/boot/overlay-user/microduck-uart48.dts` 内容如下：
+
+```dts
+/dts-v1/;
+/plugin/;
+/ {
+    fragment@0 {
+        target-path = "/soc@3000000/uart@2500000";
+        __overlay__ {
+            assigned-clocks = <0x12 46>;
+            assigned-clock-parents = <0x12 6>;
+            assigned-clock-rates = <48000000>;
+        };
+    };
+};
+```
+
+使用 `dtc -@` 编译为同名 `.dtbo`，先用 `fdtoverlay` 与实际基础 DTB、I²C0 overlay
+试合并成功，再在 `orangepiEnv.txt` 的 `user_overlays` 中加入 `microduck-uart48`。
+保留 `console=display`、`earlycon=off`、`overlays=i2c0`。正常重启后实测：
+APB-UART 为 `48000000`，串口驱动报告 `uartclk = 48000000`、
+`last baud : 1000000 (dl = 3)`；Wi-Fi 仍连接，蓝牙控制器 `Powered: yes`。
+这是 UART 时钟配置，不是 CPU 或 SD 卡时钟调整。
+
+### 程序和配置
+
+正式发布版 **0.23.16 / 9238b61** 已通过安装器下载、验签并安装；
+`robotd`、`studio`、`configd`、`updaterd` 均为 active，Studio HTTP 返回 200，
+`robotctl update check` 返回 `up_to_date`。ONNX Runtime 使用第 8 节的 **1.23.2 临时方案**，
+已通过动态加载检查。本地尚未发布的 P 设置界面改动未混入本次安装。
+
+串口和全局 P 的显式设置迁移到了用户配置层 `/var/lib/robot/robotd.toml`：
+`bus.port = "/dev/ttyS0"`、`policy.gain = 6`、`safety.gain_limp = 2`。
+基础层 `/etc/robot/robotd.toml` 保留 `bus.driver = "feetech1910"`。
+服务启动命令不带 `--port` 或 `--servo-debug`。只查看基础层文件不能判断最终生效配置。
+
+本次没有执行标定、保持、跟随或运动指令。最初仅主控供电，只读 Probe 的舵机反馈全部超时，
+头部 IMU 读取也未成功。随后用户接上舵机／外设，再次只读 Probe 已有 15/15 颗应答，
+电压 7.9～8.1 V、温度 26～28℃，所有扭矩使能回读均为 false。
+使用 `/usr/sbin/i2cget -y 0 0x6a 0x0f` 读到头部 IMU 身份值 `0x70`，确认 I²C 通信恢复。
+这不代替身体 IMU、姿态数据、标定和运动验证；当前软件仍报告待初始化。
